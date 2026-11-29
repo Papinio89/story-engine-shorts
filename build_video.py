@@ -1,13 +1,15 @@
 import asyncio
+import base64
 import io
 import json
 import os
+import random
 import textwrap
 import edge_tts
 import numpy as np
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from moviepy.editor import (
     AudioFileClip,
     CompositeAudioClip,
@@ -30,43 +32,88 @@ async def generate_voice(text: str, output_path: str):
     await communicate.save(output_path)
 
 
-def fetch_scene_image(prompt: str, output_path: str):
-    """Generuje pionowy obraz 9:16 bezpośrednio przez Google Imagen 3 (GEMINI_API_KEY)."""
-    try:
-        result = client.models.generate_images(
-            model="imagen-3.0-generate-002",
-            prompt=prompt,
-            config=types.GenerateImagesConfig(
-                number_of_images=1,
-                output_mime_type="image/jpeg",
-                aspect_ratio="9:16",
-            ),
-        )
-        if result.generated_images:
-            img_bytes = result.generated_images[0].image.image_bytes
-            img = Image.open(io.BytesIO(img_bytes)).convert("RGB").resize((WIDTH, HEIGHT))
-            img.save(output_path, quality=95)
-            print("Wygenerowano obraz przez Imagen 3.")
-            return
-    except Exception as e:
-        print(f"Błąd Imagen 3 ({e}), tworzę tło zastępcze.")
+def _draw_procedural_background(prompt: str, output_path: str):
+    """Tworzy dynamiczne tło z gradientem i miękkimi poświatami (zamiast czarnego ekranu)."""
+    seed = sum(ord(c) for c in prompt)
+    rng = random.Random(seed)
 
-    # Fallback: ciemny gradient zamiast płaskiego czarnego
-    img = Image.new("RGB", (WIDTH, HEIGHT), color=(20, 26, 38))
-    img.save(output_path)
+    palettes = [
+        ((15, 23, 42), (30, 58, 138), (245, 158, 11)),
+        ((24, 24, 27), (88, 28, 135), (236, 72, 153)),
+        ((17, 24, 39), (6, 78, 59), (16, 185, 129)),
+        ((28, 25, 23), (120, 53, 15), (251, 191, 36)),
+    ]
+    c1, c2, accent = palettes[seed % len(palettes)]
+
+    y_idx = np.linspace(0, 1, HEIGHT)[:, None]
+    top_rgb = np.array(c1, dtype=np.float32)
+    bot_rgb = np.array(c2, dtype=np.float32)
+    grad = (top_rgb * (1 - y_idx) + bot_rgb * y_idx).astype(np.uint8)
+    grad_full = np.repeat(grad[:, None, :], WIDTH, axis=1)
+    img = Image.fromarray(grad_full, mode="RGB").convert("RGBA")
+
+    glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    for _ in range(4):
+        cx = rng.randint(150, WIDTH - 150)
+        cy = rng.randint(250, HEIGHT - 250)
+        r = rng.randint(260, 520)
+        alpha = rng.randint(35, 70)
+        gdraw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*accent, alpha))
+
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=110))
+    img = Image.alpha_composite(img, glow).convert("RGB")
+    img.save(output_path, quality=95)
+
+
+def fetch_scene_image(prompt: str, output_path: str):
+    """Generuje obraz przez Gemini generate_content; przy błędzie używa tła proceduralnego."""
+    models_to_try = [
+        "gemini-2.5-flash-image",
+        "gemini-3.6-flash",
+    ]
+    image_prompt = f"Generate a vertical 9:16 image. {prompt}"
+
+    for model_name in models_to_try:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=image_prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio="9:16"),
+                ),
+            )
+            candidates = getattr(response, "candidates", None) or []
+            for cand in candidates:
+                content = getattr(cand, "content", None)
+                parts = getattr(content, "parts", None) or []
+                for part in parts:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        raw_bytes = inline.data
+                        if isinstance(raw_bytes, str):
+                            raw_bytes = base64.b64decode(raw_bytes)
+                        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB").resize((WIDTH, HEIGHT))
+                        img.save(output_path, quality=95)
+                        print(f"Wygenerowano obraz przez {model_name}.")
+                        return
+        except Exception as e:
+            print(f"Model {model_name} nie zwrócił obrazu ({e}).")
+
+    print("Używam proceduralnego tła z poświatą zamiast czarnego ekranu.")
+    _draw_procedural_background(prompt, output_path)
 
 
 def add_subtitles_and_overlay(image_path: str, subtitle: str, scene_idx: int, total_scenes: int, output_path: str):
     """Nakłada winietę, duże napisy z cieniem oraz pasek postępu na dole."""
     img = Image.open(image_path).convert("RGBA").resize((WIDTH, HEIGHT))
 
-    # Lekkie przyciemnienie dla czytelności napisów (nie zakrywa obrazu!)
     overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 75))
     img = Image.alpha_composite(img, overlay)
 
     draw = ImageDraw.Draw(img)
 
-    # Pasek postępu na samym dole ekranu
     bar_height = 14
     progress_w = int(WIDTH * (scene_idx / total_scenes))
     draw.rectangle([0, HEIGHT - bar_height, WIDTH, HEIGHT], fill=(255, 255, 255, 60))
@@ -95,7 +142,6 @@ def add_subtitles_and_overlay(image_path: str, subtitle: str, scene_idx: int, to
         x = (WIDTH - text_w) // 2
         y = start_y + i * line_height
 
-        # Mocny czarny obrys + żółto-biały kontrastowy tekst
         draw.text(
             (x, y),
             line,
@@ -135,7 +181,7 @@ async def main():
     scenes = data["scenes"]
     total_scenes = len(scenes)
     clips = []
-    crossfade_dur = 0.35  # Płynne przenikanie między scenami
+    crossfade_dur = 0.35
 
     for i, scene in enumerate(scenes):
         idx = scene["scene_number"]
