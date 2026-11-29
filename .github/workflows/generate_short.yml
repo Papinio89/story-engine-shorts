@@ -30,9 +30,11 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python generate_story.py
-
       - name: Krok 2 - Renderowanie wideo MP4 (Lektor + Obrazy + Napisy)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python build_video.py
+
 
       - name: Zapisz gotowy film i JSON do pobrania
         uses: actions/upload-artifact@v4
