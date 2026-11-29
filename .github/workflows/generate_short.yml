@@ -1,0 +1,44 @@
+name: Generate Storytelling Short
+
+on:
+  workflow_dispatch:  # Przycisk "Run workflow" w zakładce Actions
+  schedule:
+    - cron: '0 12 * * *'  # Codziennie o 12:00 UTC (13:00/14:00 w Polsce)
+
+permissions:
+  contents: read
+
+jobs:
+  build-short:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Pobierz repozytorium
+        uses: actions/checkout@v4
+
+      - name: Konfiguracja Pythona 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalacja bibliotek
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Krok 1 - Generowanie scenariusza (Gemini + Search Grounding)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python generate_story.py
+
+      - name: Krok 2 - Renderowanie wideo MP4 (Lektor + Obrazy + Napisy)
+        run: python build_video.py
+
+      - name: Zapisz gotowy film i JSON do pobrania
+        uses: actions/upload-artifact@v4
+        with:
+          name: ready-short-package
+          path: |
+            output/final_short.mp4
+            output/story_data.json
+          retention-days: 7
