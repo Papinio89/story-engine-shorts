@@ -16,6 +16,7 @@ from moviepy.editor import (
     CompositeAudioClip,
     CompositeVideoClip,
     ImageClip,
+    VideoClip,
     concatenate_videoclips,
 )
 
@@ -61,7 +62,6 @@ def wrap_text_safe(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFo
 
     lines.append(current)
 
-    # Jeśli pojedyncze słowo jest szersze niż max_width, łamiemy je awaryjnie
     final_lines: list[str] = []
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font)
@@ -104,7 +104,6 @@ async def generate_voice_and_timings(text: str, audio_path: str) -> list[dict]:
                         "end": start_sec + dur_sec,
                     })
 
-    # Grupujemy słowa w krótkie, dynamiczne paczki po 3-4 słowa
     chunks: list[dict] = []
     group_size = 3
     for i in range(0, len(word_events), group_size):
@@ -134,7 +133,6 @@ def _draw_rich_background(prompt: str, output_path: str):
     ]
     c1, c2, accent = palettes[seed % len(palettes)]
 
-    # Renderujemy w 1.2x większym rozmiarze pod płynny ruch kamery
     big_w, big_h = int(WIDTH * 1.2), int(HEIGHT * 1.2)
     y_idx = np.linspace(0, 1, big_h)[:, None]
     grad = (np.array(c1, dtype=np.float32) * (1 - y_idx) + np.array(c2, dtype=np.float32) * y_idx).astype(np.uint8)
@@ -148,7 +146,6 @@ def _draw_rich_background(prompt: str, output_path: str):
         r = rng.randint(280, 620)
         gdraw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*accent, rng.randint(45, 90)))
 
-    # Subtelne linie geometryczne dla dynamiki
     for _ in range(5):
         x1, y1 = rng.randint(0, big_w), rng.randint(0, big_h)
         x2, y2 = rng.randint(0, big_w), rng.randint(0, big_h)
@@ -187,7 +184,6 @@ def fetch_scene_image(prompt: str, output_path: str):
                         raw_bytes = inline.data
                         if isinstance(raw_bytes, str):
                             raw_bytes = base64.b64decode(raw_bytes)
-                        # 1.2x większy kadr pozwala na płynny pan & zoom bez utraty jakości
                         img = Image.open(io.BytesIO(raw_bytes)).convert("RGB").resize(
                             (int(WIDTH * 1.2), int(HEIGHT * 1.2)), Image.Resampling.LANCZOS
                         )
@@ -201,25 +197,19 @@ def fetch_scene_image(prompt: str, output_path: str):
     _draw_rich_background(prompt, output_path)
 
 
-def build_moving_background_clip(raw_img_path: str, duration: float, scene_idx: int) -> ImageClip:
+def build_moving_background_clip(raw_img_path: str, duration: float, scene_idx: int) -> VideoClip:
     """Tworzy płynny ruch kamery (zoom + pan) na obrazie 1.2x."""
     img_np = np.array(Image.open(raw_img_path).convert("RGB"))
     big_h, big_w, _ = img_np.shape
-
-    # Różne trajektorie ruchu dla każdej sceny
     mode = scene_idx % 4
 
     def make_frame(t: float) -> np.ndarray:
         p = min(max(t / max(duration, 0.01), 0.0), 1.0)
-        # Płynne wygładzenie (ease-in-out)
         ease = 0.5 - 0.5 * math.cos(math.pi * p)
 
-        # Skala okna kadru: od 1.0 (pełny kadr 1.2x) do ~0.85 (zbliżenie)
         crop_scale = (1.0 - 0.14 * ease) if mode in (0, 2) else (0.86 + 0.14 * ease)
-        cw = int(WIDTH * crop_scale)
-        ch = int(HEIGHT * crop_scale)
-        cw = min(cw, big_w)
-        ch = min(ch, big_h)
+        cw = min(int(WIDTH * crop_scale), big_w)
+        ch = min(int(HEIGHT * crop_scale), big_h)
 
         max_x = max(0, big_w - cw)
         max_y = max(0, big_h - ch)
@@ -241,7 +231,7 @@ def build_moving_background_clip(raw_img_path: str, duration: float, scene_idx: 
         resized = Image.fromarray(cropped).resize((WIDTH, HEIGHT), Image.Resampling.BILINEAR)
         return np.array(resized)
 
-    return ImageClip(make_frame, ismask=False).set_duration(duration)
+    return VideoClip(make_frame, duration=duration)
 
 
 def render_subtitle_overlay_clip(text: str, start: float, end: float, is_top_badge: bool = False) -> ImageClip:
@@ -264,10 +254,8 @@ def render_subtitle_overlay_clip(text: str, start: float, end: float, is_top_bad
     if is_top_badge:
         y_start = 150
     else:
-        # Dolna-środkowa strefa bezpieczna dla Shorts / Reels / TikTok
         y_start = int(HEIGHT * 0.66) - (block_h // 2)
 
-    # Półprzezroczyste ciemne tło za napisami dla wysokiej czytelności
     pad_x = 34
     pad_y = 22
     box_left = margin_x - pad_x
@@ -324,34 +312,28 @@ async def main():
         audio_path = f"{TEMP_DIR}/audio_{idx}.mp3"
         raw_img_path = f"{TEMP_DIR}/raw_{idx}.jpg"
 
-        # 1. Głos lektora + znaczniki czasu słów
         word_chunks = await generate_voice_and_timings(scene["narration"], audio_path)
         audio_clip = AudioFileClip(audio_path)
         duration = audio_clip.duration + 0.25
 
-        # 2. Obraz i płynny ruch kamery
         fetch_scene_image(scene["image_prompt"], raw_img_path)
         bg_clip = build_moving_background_clip(raw_img_path, duration, idx)
 
-        # Przyciemnienie całego tła, żeby napisy i detale były czytelne
         dim_clip = ColorClip(size=(WIDTH, HEIGHT), color=(0, 0, 0)).set_opacity(0.28).set_duration(duration)
 
         overlays = [bg_clip, dim_clip]
 
-        # 3. Stały górny tytuł sceny (krótki badge z bezpiecznym marginesem)
         top_badge = render_subtitle_overlay_clip(
             scene.get("subtitle", ""), start=0.0, end=duration, is_top_badge=True
         )
         overlays.append(top_badge)
 
-        # 4. Napisy płynące z lektorem (po 3 słowa w rytm mowy)
         if word_chunks:
             for ch in word_chunks:
                 s_t = max(0.0, ch["start"])
                 e_t = min(duration, max(s_t + 0.2, ch["end"] + 0.08))
                 overlays.append(render_subtitle_overlay_clip(ch["text"], s_t, e_t, is_top_badge=False))
         else:
-            # Awaryjnie podziel narrację na równe kawałki czasowe
             words = scene["narration"].split()
             parts = [" ".join(words[k : k + 3]) for k in range(0, len(words), 3)]
             step = duration / max(len(parts), 1)
